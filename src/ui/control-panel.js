@@ -9,6 +9,9 @@ var _panelOpen = false;
 var _resetBtn;
 var _resetArmed = false;
 var _resetTimer = 0;
+var _entryMode = '';
+var _entryColor = '';
+var _lastThemeKey = '';
 
 var GEAR_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>';
 
@@ -19,29 +22,51 @@ export function initControlPanel(plusBtn) {
   ensureControlPanel();
 }
 
+function getThemeKey() {
+  var docEl = document.documentElement;
+  return (docEl.getAttribute('lab-style') || '')
+    + '|' + (docEl.getAttribute('data-theme') || '')
+    + '|' + docEl.className
+    + '|' + (document.body ? document.body.className : '');
+}
+
 export function ensureControlPanel() {
   if (!_entry || !_panel) return;
   // 全屏时隐藏设置入口，退出全屏后由后续调用恢复
   if (document.fullscreenElement) {
-    closePanel();
-    _entry.style.display = 'none';
+    if (_entryMode !== 'hidden') {
+      closePanel();
+      _entry.style.display = 'none';
+      _entryMode = 'hidden';
+    }
     return;
   }
   var host = findEntryHost();
+  var themeKey = getThemeKey();
   if (host) {
     if (_entry.parentNode !== host.el) {
       closePanel();
       host.el.insertBefore(_entry, host.el.firstChild);
     }
-    if (host.mode === 'input-row') setEntryInInputRowStyle();
-    else setEntryInBarStyle();
+    if (_entryMode !== host.mode) {
+      if (host.mode === 'input-row') setEntryInInputRowStyle();
+      else setEntryInBarStyle();
+      _entryMode = host.mode;
+      _lastThemeKey = themeKey;
+    } else if (themeKey !== _lastThemeKey) {
+      _lastThemeKey = themeKey;
+      syncEntryColor();
+    }
   } else {
     if (_entry.parentNode !== root()) {
       closePanel();
       root().appendChild(_entry);
     }
     // 无条件重设兜底样式，确保全屏退出后 display 能恢复
-    setEntryFallbackStyle();
+    if (_entryMode !== 'fallback') {
+      setEntryFallbackStyle();
+      _entryMode = 'fallback';
+    }
   }
   if (_panelOpen) {
     var r = root();
@@ -111,7 +136,17 @@ function findEntryColor() {
 }
 
 function entryBaseStyle() {
-  return 'box-sizing:border-box;background:transparent;border:0;padding:0;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;opacity:1;color:' + findEntryColor() + ';';
+  _entryColor = findEntryColor();
+  return 'box-sizing:border-box;background:transparent;border:0;padding:0;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;opacity:1;color:' + _entryColor + ';';
+}
+
+function syncEntryColor() {
+  if (!_entry) return;
+  var color = findEntryColor();
+  if (color && color !== _entryColor) {
+    _entryColor = color;
+    _entry.style.color = color;
+  }
 }
 
 function setEntryInBarStyle() {
@@ -222,6 +257,7 @@ function togglePanel() {
 
 function openPanel() {
   if (!_entry || !_entry.isConnected) return;
+  if (_entryMode === 'bar' || _entryMode === 'input-row') syncEntryColor();
   var r = root();
   if (_panel.parentNode !== r) r.appendChild(_panel);
   _panel.style.display = 'block';

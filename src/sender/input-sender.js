@@ -3,7 +3,8 @@ import { state } from '../state.js';
 import { getScope } from '../core/env-detector.js';
 import { firstMatch } from '../utils.js';
 import { setDbg } from '../ui/debug-panel.js';
-import { canSend, sendSpecialEmoji } from '../special-emoji.js';
+import { canSend } from './cooldown.js';
+import { sendSpecialEmoji } from './special-emoji-sender.js';
 
 function setNativeValue(el, value) {
   var proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;

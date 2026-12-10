@@ -38,7 +38,6 @@
     NO_PLAYER_THRESHOLD: 30,
     LOW_FREQ_POLL_MS: 2e3,
     DM_WAIT_POLL_MS: 300,
-    DM_SCAN_POLL_MS: 300,
     LEAVE_DELAY_MS: 50
   };
   var UI = {
@@ -180,6 +179,260 @@
     return false;
   }
 
+  // src/ui/safe-container.js
+  var _safeContainer;
+  function ensureSafeContainer() {
+    if (!_safeContainer) {
+      _safeContainer = document.createElement("div");
+      _safeContainer.dataset.dm1Safe = "1";
+      _safeContainer.style.cssText = "position:fixed;inset:0;overflow:visible;pointer-events:none;z-index:" + (UI.Z_INDEX - 1);
+    }
+    var r = root();
+    if (_safeContainer.parentNode !== r)
+      r.appendChild(_safeContainer);
+    return _safeContainer;
+  }
+  function getSafeContainer() {
+    return _safeContainer;
+  }
+  function rescue(el) {
+    ensureSafeContainer();
+    _safeContainer.appendChild(el);
+    el.style.pointerEvents = "auto";
+  }
+
+  // src/ui/debug-panel.js
+  var _debugPanel;
+  function initDebugPanel() {
+    if (isActivityShell()) {
+      var existingTop = document.querySelector('[data-dm1-debug="1"]');
+      if (existingTop)
+        existingTop.remove();
+      return null;
+    }
+    if (_debugPanel && _debugPanel.isConnected)
+      return _debugPanel;
+    var existing = document.querySelector('[data-dm1-debug="1"]');
+    if (existing) {
+      _debugPanel = existing;
+      _debugPanel.style.display = CONFIG.debug ? "block" : "none";
+      ensureDebugPanelParent();
+      return _debugPanel;
+    }
+    _debugPanel = document.createElement("div");
+    _debugPanel.dataset.dm1Debug = "1";
+    _debugPanel.style.cssText = "position:fixed;left:10px;top:10px;z-index:" + UI.Z_INDEX + ";min-width:360px;max-width:52vw;padding:8px 10px;border-radius:8px;background:rgba(0,0,0,.72);color:#7CFFB2;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;white-space:pre-wrap;word-break:break-all;pointer-events:none;display:" + (CONFIG.debug ? "block" : "none");
+    ensureDebugPanelParent();
+    return _debugPanel;
+  }
+  function ensureDebugPanelParent() {
+    if (!_debugPanel)
+      return;
+    var r = root();
+    if (_debugPanel.parentNode !== r)
+      r.appendChild(_debugPanel);
+  }
+  var DBG = {
+    frame: 0,
+    dmCount: 0,
+    mouse: "0,0",
+    hitText: "",
+    hitType: "",
+    btnVisible: false,
+    frozen: false,
+    hitSource: "",
+    hitSelector: "",
+    hitRect: "",
+    currentConnected: false,
+    lastSend: "",
+    lastErr: "",
+    fullscreen: false,
+    cooldownMs: CONFIG.cooldownMs,
+    enableSendCooldown: CONFIG.enableSendCooldown
+  };
+  var _renderScheduled = false;
+  function setDbg(k, v) {
+    if (!CONFIG.debug)
+      return;
+    if (DBG[k] === v)
+      return;
+    DBG[k] = v;
+    if (_renderScheduled)
+      return;
+    _renderScheduled = true;
+    Promise.resolve().then(function() {
+      _renderScheduled = false;
+      renderDebug();
+    });
+  }
+  function renderDebug() {
+    if (!CONFIG.debug || !_debugPanel)
+      return;
+    _debugPanel.textContent = "[DM+1 DEBUG " + (true ? "v0.0.8" : "dev") + "]\nframe            : " + DBG.frame + "\ndmCount          : " + DBG.dmCount + "\nmouse            : " + DBG.mouse + "\nhitType          : " + (DBG.hitType || "(none)") + "\nhitText          : " + (DBG.hitText || "(none)") + "\nhitSource        : " + (DBG.hitSource || "(none)") + "\nhitSelector      : " + (DBG.hitSelector || "(none)") + "\nhitRect          : " + (DBG.hitRect || "(none)") + "\nbtnVisible       : " + DBG.btnVisible + "\nfrozen           : " + DBG.frozen + "\ncurrentConnected : " + DBG.currentConnected + "\nlastSend         : " + (DBG.lastSend || "(none)") + "\nlastErr          : " + (DBG.lastErr || "(none)") + "\nenableCooldown   : " + DBG.enableSendCooldown + "\ncooldownMs       : " + DBG.cooldownMs + "\nfullscreen       : " + DBG.fullscreen;
+  }
+
+  // src/core/observer.js
+  function eachDanmuNode(root2, fn) {
+    if (!root2 || !root2.getElementsByClassName)
+      return false;
+    var list = root2.getElementsByClassName(DM_CLASS);
+    for (var i = 0; i < list.length; i++) {
+      var el = list[i];
+      if (el.getAttribute && el.getAttribute("role") !== "comment")
+        continue;
+      if (fn(el) === true)
+        return true;
+    }
+    return false;
+  }
+  function countDanmuNodes(root2) {
+    var count = 0;
+    eachDanmuNode(root2, function() {
+      count++;
+    });
+    return count;
+  }
+  function findDmContainer() {
+    return firstMatch(getScope(), DM_CONTAINER_SELECTORS);
+  }
+  var _mo;
+  function bindObserverTarget(container) {
+    if (state.dmObserverTarget && !state.dmObserverTarget.isConnected) {
+      state.dmObserverTarget = null;
+    }
+    var scope = getScope();
+    var dmContainer = container && container.isConnected ? container : findDmContainer();
+    var nextTarget = dmContainer || firstMatch(scope, PLAYER_SELECTORS) || scope;
+    if (state.dmObserverTarget === nextTarget)
+      return;
+    if (_mo)
+      _mo.disconnect();
+    state.dmObserverTarget = nextTarget;
+    _mo = new MutationObserver(function() {
+      var hit = state.currentHit;
+      if (!hit || !hit.el)
+        return;
+      var el = hit.el;
+      if (el.dataset && el.dataset.dm1Frozen === "1" && !el.isConnected) {
+        rescue(el);
+        setDbg("currentConnected", true);
+      }
+    });
+    _mo.observe(state.dmObserverTarget, { childList: true, subtree: true });
+  }
+
+  // src/core/hit-test.js
+  function resolveContainer(container) {
+    if (container && isElementAlive(container))
+      return container;
+    return firstMatch(getScope(), DM_CONTAINER_SELECTORS);
+  }
+  function buildSelector(el) {
+    var parts = [];
+    var cur = el;
+    for (var i = 0; i < 4 && cur && cur !== document.body; i++) {
+      var tag = cur.tagName ? cur.tagName.toLowerCase() : "node";
+      var id = cur.id ? "#" + cur.id : "";
+      var cls = cur.classList && cur.classList.length ? "." + Array.prototype.slice.call(cur.classList, 0, 2).join(".") : "";
+      parts.unshift(tag + id + cls);
+      cur = cur.parentElement;
+    }
+    return parts.join(" > ");
+  }
+  function rectText(r) {
+    return Math.round(r.left) + "," + Math.round(r.top) + "," + Math.round(r.width) + "," + Math.round(r.height);
+  }
+  function isVisibleDanmu(el) {
+    if (!el)
+      return false;
+    if (el.classList) {
+      if (!el.classList.contains("bili-danmaku-x-show"))
+        return false;
+      if (el.classList.contains("bili-danmaku-x-disable"))
+        return false;
+    }
+    return true;
+  }
+  function mayIntersectY(el, y, containerRect) {
+    if (!containerRect)
+      return true;
+    if (el.parentElement && el.parentElement.classList && el.parentElement.classList.contains("bili-danmaku-x-dm-rotate")) {
+      return true;
+    }
+    var isCenter = el.classList && el.classList.contains("bili-danmaku-x-center");
+    var yRaw = "";
+    if (el.style && el.style.getPropertyValue) {
+      yRaw = isCenter ? el.style.getPropertyValue("--translateY") : el.style.getPropertyValue("--top");
+    }
+    yRaw = String(yRaw || "").trim();
+    if (!yRaw || !/^[-+]?\d*\.?\d+(?:px)?$/i.test(yRaw))
+      return true;
+    var laneTop = parseFloat(yRaw);
+    var inlineH = el.style && el.style.height ? parseFloat(el.style.height) : 0;
+    var fontSize = el.style && el.style.getPropertyValue ? parseFloat(el.style.getPropertyValue("--fontSize")) : 0;
+    var estH = Math.max(inlineH || 0, (fontSize || 25) * 2, 56);
+    var relY = y - containerRect.top;
+    var pad = UI.HIT_PADDING_PX + 8;
+    return relY >= laneTop - pad && relY <= laneTop + estH + pad;
+  }
+  function testElementHit(el, x, y, source) {
+    if (!isElementAlive(el))
+      return null;
+    var r = el.getBoundingClientRect();
+    if (r.width <= 4)
+      return null;
+    if (!pointInRect(x, y, r, UI.HIT_PADDING_PX))
+      return null;
+    return {
+      el,
+      rect: r,
+      rectText: CONFIG.debug ? rectText(r) : "",
+      selector: CONFIG.debug ? buildSelector(el) : "",
+      source
+    };
+  }
+  function laneScan(container, x, y, containerRect) {
+    if (!container)
+      return null;
+    var hit = null;
+    eachDanmuNode(container, function(el) {
+      if (!isVisibleDanmu(el))
+        return;
+      if (!mayIntersectY(el, y, containerRect))
+        return;
+      var res = testElementHit(el, x, y, "laneScan");
+      if (res) {
+        hit = res;
+        return true;
+      }
+    });
+    return hit;
+  }
+  function hitTest(x, y, container, containerRect) {
+    if (x == null || y == null)
+      return null;
+    if (state.currentHit && state.currentHit.el) {
+      var curHit = testElementHit(state.currentHit.el, x, y, "currentHit");
+      if (curHit)
+        return curHit;
+    }
+    var safe = getSafeContainer();
+    if (safe && safe.children && safe.children.length) {
+      for (var i = 0; i < safe.children.length; i++) {
+        var safeHit = testElementHit(safe.children[i], x, y, "safeContainer");
+        if (safeHit)
+          return safeHit;
+      }
+    }
+    var dmContainer = resolveContainer(container);
+    if (!dmContainer)
+      return null;
+    var cr = containerRect || dmContainer.getBoundingClientRect();
+    if (cr.width > 0 && cr.height > 0 && !pointInRect(x, y, cr, UI.HIT_PADDING_PX))
+      return null;
+    return laneScan(dmContainer, x, y, cr);
+  }
+
   // src/emoji-map.js
   var EMOJI_ID_TO_NAME = {
     "05ef7849e7313e9c32887df922613a7c1ad27f12": "\u85CF\u72D0",
@@ -266,70 +519,7 @@
     "ffb53c252b085d042173379ac724694ce3196194": "\u5403\u74DC"
   };
 
-  // src/ui/debug-panel.js
-  var _debugPanel;
-  function initDebugPanel() {
-    if (isActivityShell()) {
-      var existingTop = document.querySelector('[data-dm1-debug="1"]');
-      if (existingTop)
-        existingTop.remove();
-      return null;
-    }
-    if (_debugPanel && _debugPanel.isConnected)
-      return _debugPanel;
-    var existing = document.querySelector('[data-dm1-debug="1"]');
-    if (existing) {
-      _debugPanel = existing;
-      _debugPanel.style.display = CONFIG.debug ? "block" : "none";
-      ensureDebugPanelParent();
-      return _debugPanel;
-    }
-    _debugPanel = document.createElement("div");
-    _debugPanel.dataset.dm1Debug = "1";
-    _debugPanel.style.cssText = "position:fixed;left:10px;top:10px;z-index:" + UI.Z_INDEX + ";min-width:360px;max-width:52vw;padding:8px 10px;border-radius:8px;background:rgba(0,0,0,.72);color:#7CFFB2;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;white-space:pre-wrap;word-break:break-all;pointer-events:none;display:" + (CONFIG.debug ? "block" : "none");
-    ensureDebugPanelParent();
-    return _debugPanel;
-  }
-  function ensureDebugPanelParent() {
-    if (!_debugPanel)
-      return;
-    var r = root();
-    if (_debugPanel.parentNode !== r)
-      r.appendChild(_debugPanel);
-  }
-  var DBG = {
-    frame: 0,
-    dmCount: 0,
-    mouse: "0,0",
-    hitText: "",
-    hitType: "",
-    btnVisible: false,
-    frozen: false,
-    hitSource: "",
-    hitSelector: "",
-    hitRect: "",
-    currentConnected: false,
-    lastSend: "",
-    lastErr: "",
-    fullscreen: false,
-    cooldownMs: CONFIG.cooldownMs,
-    enableSendCooldown: CONFIG.enableSendCooldown
-  };
-  function setDbg(k, v) {
-    if (!CONFIG.debug)
-      return;
-    if (DBG[k] === v)
-      return;
-    DBG[k] = v;
-    renderDebug();
-  }
-  function renderDebug() {
-    if (!CONFIG.debug || !_debugPanel)
-      return;
-    _debugPanel.textContent = "[DM+1 DEBUG " + (true ? "v0.0.8" : "dev") + "]\nframe            : " + DBG.frame + "\ndmCount          : " + DBG.dmCount + "\nmouse            : " + DBG.mouse + "\nhitType          : " + (DBG.hitType || "(none)") + "\nhitText          : " + (DBG.hitText || "(none)") + "\nhitSource        : " + (DBG.hitSource || "(none)") + "\nhitSelector      : " + (DBG.hitSelector || "(none)") + "\nhitRect          : " + (DBG.hitRect || "(none)") + "\nbtnVisible       : " + DBG.btnVisible + "\nfrozen           : " + DBG.frozen + "\ncurrentConnected : " + DBG.currentConnected + "\nlastSend         : " + (DBG.lastSend || "(none)") + "\nlastErr          : " + (DBG.lastErr || "(none)") + "\nenableCooldown   : " + DBG.enableSendCooldown + "\ncooldownMs       : " + DBG.cooldownMs + "\nfullscreen       : " + DBG.fullscreen;
-  }
-
-  // src/special-emoji.js
+  // src/core/emoji.js
   var availableHashes = {};
   var availableLoaded = false;
   function emojiHashFromSrc(src) {
@@ -338,8 +528,13 @@
     var m = src.match(/bfs\/(?:live|emote)\/([0-9a-f]+)/i);
     return m ? m[1] : "";
   }
+  function specialEmojiFromImg(img) {
+    if (!img)
+      return "";
+    return emojiHashFromSrc(img.getAttribute("src") || img.src || "");
+  }
   function roomIdFromPath() {
-    var m = location.pathname.match(/^\/(\d+)/);
+    var m = location.pathname.match(/^\/(?:blanc\/)?(\d+)/);
     return m ? m[1] : "";
   }
   function refreshAvailableEmojis() {
@@ -351,6 +546,7 @@
     }).then(function(json) {
       if (!json || json.code !== 0 || !json.data || !Array.isArray(json.data.data))
         return false;
+      var nextHashes = {};
       json.data.data.forEach(function(pkg) {
         if (!pkg || !Array.isArray(pkg.emoticons))
           return;
@@ -363,9 +559,10 @@
           var hash = emojiHashFromSrc(e.url || "");
           if (!hash)
             return;
-          availableHashes[hash.toLowerCase()] = 1;
+          nextHashes[hash.toLowerCase()] = 1;
         });
       });
+      availableHashes = nextHashes;
       availableLoaded = true;
       return true;
     }).catch(function() {
@@ -377,101 +574,6 @@
       return true;
     return !!availableHashes[String(hash || "").toLowerCase()];
   }
-  function specialEmojiFromImg(img) {
-    if (!img)
-      return "";
-    return emojiHashFromSrc(img.getAttribute("src") || img.src || "");
-  }
-  function queryScope(selector) {
-    var scope = document.fullscreenElement || document;
-    var el = scope.querySelector(selector);
-    if (el)
-      return el;
-    return document.querySelector(selector);
-  }
-  function findPanelButton() {
-    return queryScope('.emoticons-panel[title="\u8868\u60C5\u5305"]') || queryScope(".icon-right-part .emoticons-panel") || queryScope(".emoticons-panel");
-  }
-  function panelOpen() {
-    return !!queryScope(".emoticons-pane, .emoticon-item");
-  }
-  function findEmoticonItem(hash) {
-    var scope = document.fullscreenElement || document;
-    var items = scope.querySelectorAll(".emoticon-item");
-    if (!items.length)
-      items = document.querySelectorAll(".emoticon-item");
-    for (var i = 0; i < items.length; i++) {
-      var img = items[i].querySelector("img");
-      var src = img && (img.getAttribute("src") || img.src) || "";
-      var m = src.match(/bfs\/(?:live|emote)\/([0-9a-f]+)/i);
-      if (m && m[1].toLowerCase() === hash.toLowerCase())
-        return items[i];
-    }
-    return null;
-  }
-  function activateEmoticonTab(item) {
-    var pane = item.closest ? item.closest(".img-pane") : null;
-    if (!pane || !pane.parentNode)
-      return;
-    var panes = Array.prototype.filter.call(pane.parentNode.children, function(el) {
-      return el.classList && el.classList.contains("img-pane");
-    });
-    var idx = -1;
-    for (var i = 0; i < panes.length; i++) {
-      if (panes[i] === pane) {
-        idx = i;
-        break;
-      }
-    }
-    if (idx < 0)
-      return;
-    var tab = pane.parentNode.querySelectorAll(".tab-pane-item")[idx];
-    if (tab && !tab.classList.contains("active"))
-      tab.click();
-  }
-  function sendSpecialEmoji(hash) {
-    var now = Date.now();
-    if (!canSend(now)) {
-      setDbg("lastErr", "cooldown");
-      return false;
-    }
-    state.lastSendAt = now;
-    var btn = findPanelButton();
-    var item = findEmoticonItem(hash);
-    if (!item && btn && !panelOpen())
-      btn.click();
-    else if (item)
-      activateEmoticonTab(item);
-    var tries = 0;
-    var timer = setInterval(function() {
-      tries++;
-      var found = findEmoticonItem(hash);
-      if (found) {
-        clearInterval(timer);
-        activateEmoticonTab(found);
-        setTimeout(function() {
-          var ready = findEmoticonItem(hash);
-          if (ready)
-            ready.click();
-        }, 60);
-        setDbg("lastErr", "");
-        setDbg("lastSend", "emoji:" + hash);
-        return;
-      }
-      if (!panelOpen() && btn && tries < 3)
-        btn.click();
-      if (tries >= 10) {
-        clearInterval(timer);
-        setDbg("lastErr", "special_emoji_not_found");
-      }
-    }, 150);
-    return true;
-  }
-  function canSend(now) {
-    if (!CONFIG.enableSendCooldown)
-      return true;
-    return now - state.lastSendAt >= CONFIG.cooldownMs;
-  }
 
   // src/core/danmu-parser.js
   function resolveEmojiNameFromImg(img) {
@@ -481,12 +583,13 @@
     var rid = img.dataset.resourceId || img.getAttribute("data-resource-id") || img.getAttribute("data-resourceId") || img.dataset.id || img.getAttribute("data-id") || "";
     if (!rid) {
       var src = img.getAttribute("src") || img.src || "";
-      var match = src.match(/bfs\/live\/([0-9a-f]+)/i);
-      if (match)
-        rid = match[1];
+      rid = emojiHashFromSrc(src);
     }
-    if (rid && EMOJI_ID_TO_NAME[rid])
-      return EMOJI_ID_TO_NAME[rid];
+    if (rid) {
+      var mapped = EMOJI_ID_TO_NAME[rid] || EMOJI_ID_TO_NAME[String(rid).toLowerCase()];
+      if (mapped)
+        return mapped;
+    }
     return "";
   }
   function getDmText(el) {
@@ -529,219 +632,6 @@
       return { type: "emoji-special", text: parts[0].hash, hash: parts[0].hash };
     var type = hasText && hasEmoji ? "mixed" : hasText ? "text" : hasEmoji ? "emoji" : "unknown";
     return { type, text };
-  }
-
-  // src/core/danmu-cache.js
-  var _parsedCache = /* @__PURE__ */ new WeakMap();
-  function cacheParsed(el, payload) {
-    if (!el)
-      return;
-    payload._raw = el.textContent;
-    _parsedCache.set(el, payload);
-  }
-  function getCachedParsed(el) {
-    return _parsedCache.get(el);
-  }
-
-  // src/ui/safe-container.js
-  var _safeContainer;
-  function ensureSafeContainer() {
-    if (!_safeContainer) {
-      _safeContainer = document.createElement("div");
-      _safeContainer.dataset.dm1Safe = "1";
-      _safeContainer.style.cssText = "position:fixed;inset:0;overflow:visible;pointer-events:none;z-index:" + (UI.Z_INDEX - 1);
-    }
-    var r = root();
-    if (_safeContainer.parentNode !== r)
-      r.appendChild(_safeContainer);
-    return _safeContainer;
-  }
-  function getSafeContainer() {
-    return _safeContainer;
-  }
-  function rescue(el) {
-    ensureSafeContainer();
-    _safeContainer.appendChild(el);
-    el.style.pointerEvents = "auto";
-  }
-
-  // src/core/observer.js
-  function isDanmuNode(node) {
-    if (node.nodeType !== Node.ELEMENT_NODE)
-      return false;
-    if (!(node instanceof HTMLElement))
-      return false;
-    return !!(node.classList && node.classList.contains(DM_CLASS)) && node.getAttribute("role") === "comment";
-  }
-  function eachDanmuNode(root2, fn) {
-    if (!root2 || !root2.getElementsByClassName)
-      return false;
-    var list = root2.getElementsByClassName(DM_CLASS);
-    for (var i = 0; i < list.length; i++) {
-      var el = list[i];
-      if (el.getAttribute && el.getAttribute("role") !== "comment")
-        continue;
-      if (fn(el) === true)
-        return true;
-    }
-    return false;
-  }
-  function cacheIfNeeded(el) {
-    if (!(el instanceof HTMLElement))
-      return;
-    var cached = getCachedParsed(el);
-    if (cached)
-      return;
-    var parsed = getDmText(el);
-    cacheParsed(el, parsed);
-  }
-  function scanAndCache(root2, opts) {
-    if (!root2 || !root2.getElementsByClassName)
-      return;
-    var doInvalidate = opts && opts.invalidate;
-    var count = 0;
-    eachDanmuNode(root2, function(el) {
-      if (!(el instanceof HTMLElement))
-        return;
-      var cached = getCachedParsed(el);
-      if (!cached) {
-        cacheParsed(el, getDmText(el));
-      } else if (doInvalidate && el.textContent !== cached._raw) {
-        cached._raw = el.textContent;
-        var fresh = getDmText(el);
-        if (fresh.text !== cached.text || fresh.type !== cached.type) {
-          cacheParsed(el, fresh);
-        }
-      }
-      count++;
-    });
-    if (CONFIG.debug) {
-      var container = findDmContainer();
-      if (container && root2 === container) {
-        setDbg("dmCount", count);
-      } else if (!container) {
-        setDbg("dmCount", 0);
-      }
-    }
-  }
-  function findDmContainer() {
-    return firstMatch(getScope(), DM_CONTAINER_SELECTORS);
-  }
-  var _mo;
-  function bindObserverTarget(container) {
-    if (state.dmObserverTarget && !state.dmObserverTarget.isConnected) {
-      state.dmObserverTarget = null;
-    }
-    var scope = getScope();
-    var dmContainer = container && container.isConnected ? container : findDmContainer();
-    var nextTarget = dmContainer || firstMatch(scope, PLAYER_SELECTORS) || scope;
-    if (state.dmObserverTarget === nextTarget)
-      return;
-    if (_mo)
-      _mo.disconnect();
-    state.dmObserverTarget = nextTarget;
-    _mo = new MutationObserver(function(mutations) {
-      for (var mi = 0; mi < mutations.length; mi++) {
-        var added = mutations[mi].addedNodes;
-        var removed = mutations[mi].removedNodes;
-        for (var ai = 0; ai < added.length; ai++) {
-          var node = added[ai];
-          if (isDanmuNode(node))
-            cacheIfNeeded(node);
-          else if (node.nodeType === Node.ELEMENT_NODE)
-            scanAndCache(node);
-        }
-        for (var ri = 0; ri < removed.length; ri++) {
-          var rm = removed[ri];
-          if (rm.nodeType === Node.ELEMENT_NODE && rm.dataset && rm.dataset.dm1Frozen === "1") {
-            rescue(rm);
-            setDbg("currentConnected", true);
-          }
-        }
-      }
-    });
-    _mo.observe(state.dmObserverTarget, { childList: true, subtree: true });
-  }
-
-  // src/core/hit-test.js
-  function resolveDanmuNode(node) {
-    var cur = node;
-    while (cur && cur.nodeType === Node.ELEMENT_NODE) {
-      if (cur.matches && cur.matches(DM_NODE_SELECTOR))
-        return cur;
-      cur = cur.parentElement;
-    }
-    return null;
-  }
-  function resolveContainer(container) {
-    if (container && isElementAlive(container))
-      return container;
-    return firstMatch(getScope(), DM_CONTAINER_SELECTORS);
-  }
-  function buildSelector(el) {
-    var parts = [];
-    var cur = el;
-    for (var i = 0; i < 4 && cur && cur !== document.body; i++) {
-      var tag = cur.tagName ? cur.tagName.toLowerCase() : "node";
-      var id = cur.id ? "#" + cur.id : "";
-      var cls = cur.classList && cur.classList.length ? "." + Array.prototype.slice.call(cur.classList, 0, 2).join(".") : "";
-      parts.unshift(tag + id + cls);
-      cur = cur.parentElement;
-    }
-    return parts.join(" > ");
-  }
-  function rectText(r) {
-    return Math.round(r.left) + "," + Math.round(r.top) + "," + Math.round(r.width) + "," + Math.round(r.height);
-  }
-  function hitTestFromStack(x, y, container) {
-    var stack = document.elementsFromPoint(x, y);
-    for (var i = 0; i < stack.length; i++) {
-      var el = resolveDanmuNode(stack[i]);
-      if (!el)
-        continue;
-      if (container && !container.contains(el))
-        continue;
-      if (!isElementAlive(el))
-        continue;
-      var r = el.getBoundingClientRect();
-      if (r.width <= 4)
-        continue;
-      if (!pointInRect(x, y, r, UI.HIT_PADDING_PX))
-        continue;
-      return { el, rect: r, rectText: rectText(r), selector: buildSelector(el), source: "elementsFromPoint" };
-    }
-    return null;
-  }
-  function fallbackScan(container, x, y) {
-    if (!container)
-      return null;
-    var hit = null;
-    eachDanmuNode(container, function(el) {
-      if (!isElementAlive(el))
-        return;
-      var r = el.getBoundingClientRect();
-      if (r.width <= 4)
-        return;
-      if (!pointInRect(x, y, r, UI.HIT_PADDING_PX))
-        return;
-      hit = { el, rect: r, rectText: rectText(r), selector: buildSelector(el), source: "fallbackScan" };
-      return true;
-    });
-    return hit;
-  }
-  function hitTest(x, y, container, containerRect) {
-    if (x == null || y == null)
-      return null;
-    var dmContainer = resolveContainer(container);
-    if (dmContainer) {
-      var cr = containerRect || dmContainer.getBoundingClientRect();
-      if (cr.width > 0 && cr.height > 0 && !pointInRect(x, y, cr, UI.HIT_PADDING_PX))
-        return null;
-    }
-    var hit = hitTestFromStack(x, y, dmContainer);
-    if (hit)
-      return hit;
-    return fallbackScan(dmContainer, x, y);
   }
 
   // src/core/freeze.js
@@ -793,14 +683,15 @@
           el.remove();
       } else if (el.dataset.dm1RescueCleaned !== "1") {
         el.dataset.dm1RescueCleaned = "1";
-        el.addEventListener("animationend", function() {
-          if (el.parentNode)
-            el.remove();
-        });
-        setTimeout(function() {
+        var cleanupTimer = setTimeout(function() {
           if (el.parentNode)
             el.remove();
         }, TIMING.GHOST_CLEANUP_MS);
+        el.addEventListener("animationend", function() {
+          clearTimeout(cleanupTimer);
+          if (el.parentNode)
+            el.remove();
+        }, { once: true });
       }
     }
     setDbg("frozen", false);
@@ -814,7 +705,30 @@
     state.frozenRect = null;
     setDbg("hitText", "");
     setDbg("hitType", "");
+    setDbg("hitSource", "");
+    setDbg("hitSelector", "");
+    setDbg("hitRect", "");
     setDbg("currentConnected", false);
+  }
+  function cancelLeaveTimer() {
+    if (state.leaveTimer) {
+      clearTimeout(state.leaveTimer);
+      state.leaveTimer = 0;
+    }
+  }
+  function scheduleLeave(onLeave, reset) {
+    if (!state.currentHit)
+      return;
+    if (reset)
+      cancelLeaveTimer();
+    else if (state.leaveTimer)
+      return;
+    state.leaveTimer = setTimeout(function() {
+      state.leaveTimer = 0;
+      if (onLeave)
+        onLeave();
+      clearCurrentHit();
+    }, TIMING.LEAVE_DELAY_MS);
   }
 
   // src/ui/button.js
@@ -822,7 +736,7 @@
   function createPlusBtn() {
     _plusBtn = document.createElement("button");
     _plusBtn.textContent = "+1";
-    _plusBtn.style.cssText = "position:fixed;display:none;z-index:" + UI.Z_INDEX + ";padding:4px 10px;border:1px solid rgba(255,255,255,.82);border-radius:8px;background:rgba(0,0,0,.86);color:#fff;font-size:12px;line-height:1;cursor:pointer;user-select:none;pointer-events:auto;box-shadow:0 2px 10px rgba(0,0,0,.4);transform:translate(-50%,-50%);will-change:left,top;opacity:" + CONFIG.btnOpacity;
+    _plusBtn.style.cssText = "position:fixed;display:none;z-index:" + UI.Z_INDEX + ";padding:4px 10px;border:1px solid rgba(255,255,255,.82);border-radius:8px;background:rgba(0,0,0,.86);color:#fff;font-size:12px;line-height:1;cursor:pointer;user-select:none;pointer-events:auto;box-shadow:0 2px 10px rgba(0,0,0,.4);transform:translate(-50%,-50%);opacity:" + CONFIG.btnOpacity;
     return _plusBtn;
   }
   function placeBtn(el, rect) {
@@ -859,21 +773,13 @@
     if (_plusBtn && _plusBtn.parentNode !== r)
       r.appendChild(_plusBtn);
   }
-  function setupButtonEvents() {
+  function setupButtonEvents(sendDanmaku2) {
     _plusBtn.addEventListener("mouseenter", function() {
-      if (state.leaveTimer) {
-        clearTimeout(state.leaveTimer);
-        state.leaveTimer = 0;
-      }
+      cancelLeaveTimer();
     });
     _plusBtn.addEventListener("mouseleave", function() {
-      state.leaveTimer = setTimeout(function() {
-        state.leaveTimer = 0;
-        hideBtn();
-        clearCurrentHit();
-      }, TIMING.LEAVE_DELAY_MS);
+      scheduleLeave(hideBtn, true);
     });
-    var _sendDanmaku;
     _plusBtn.addEventListener("click", function(e) {
       e.preventDefault();
       e.stopPropagation();
@@ -883,9 +789,10 @@
       state.lastClickAt = now;
       if (!state.currentHit || !state.currentHit.text)
         return;
+      cancelLeaveTimer();
       state.clickLocked = true;
       setBtnFeedback();
-      _sendDanmaku(state.currentHit);
+      sendDanmaku2(state.currentHit);
       setTimeout(function() {
         resetBtnFeedback();
         state.clickLocked = false;
@@ -893,11 +800,6 @@
         clearCurrentHit();
       }, TIMING.FEEDBACK_MS);
     });
-    return {
-      injectSender: function(sendFn) {
-        _sendDanmaku = sendFn;
-      }
-    };
   }
   function setBtnFeedback() {
     _plusBtn.textContent = "\u2713";
@@ -910,6 +812,117 @@
     _plusBtn.disabled = false;
     _plusBtn.style.opacity = CONFIG.btnOpacity;
     _plusBtn.style.cursor = "";
+  }
+
+  // src/sender/cooldown.js
+  function canSend(now) {
+    if (!CONFIG.enableSendCooldown)
+      return true;
+    return now - state.lastSendAt >= CONFIG.cooldownMs;
+  }
+
+  // src/sender/special-emoji-sender.js
+  var _pendingEmojiTimer = 0;
+  var _pendingClickTimer = 0;
+  function queryScope(selector) {
+    var scope = document.fullscreenElement || document;
+    var el = scope.querySelector(selector);
+    if (el)
+      return el;
+    return document.querySelector(selector);
+  }
+  function findPanelButton() {
+    return queryScope('.emoticons-panel[title="\u8868\u60C5\u5305"]') || queryScope(".icon-right-part .emoticons-panel") || queryScope(".emoticons-panel");
+  }
+  function panelOpen() {
+    return !!queryScope(".emoticons-pane, .emoticon-item");
+  }
+  function findEmoticonItem(hash) {
+    var scope = document.fullscreenElement || document;
+    var items = scope.querySelectorAll(".emoticon-item");
+    if (!items.length)
+      items = document.querySelectorAll(".emoticon-item");
+    var target = String(hash || "").toLowerCase();
+    for (var i = 0; i < items.length; i++) {
+      var img = items[i].querySelector("img");
+      var src = img && (img.getAttribute("src") || img.src) || "";
+      var itemHash = emojiHashFromSrc(src);
+      if (itemHash && itemHash.toLowerCase() === target)
+        return items[i];
+    }
+    return null;
+  }
+  function activateEmoticonTab(item) {
+    var pane = item.closest ? item.closest(".img-pane") : null;
+    if (!pane || !pane.parentNode)
+      return;
+    var panes = Array.prototype.filter.call(pane.parentNode.children, function(el) {
+      return el.classList && el.classList.contains("img-pane");
+    });
+    var idx = -1;
+    for (var i = 0; i < panes.length; i++) {
+      if (panes[i] === pane) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0)
+      return;
+    var tab = pane.parentNode.querySelectorAll(".tab-pane-item")[idx];
+    if (tab && !tab.classList.contains("active"))
+      tab.click();
+  }
+  function sendSpecialEmoji(hash) {
+    var now = Date.now();
+    if (!canSend(now)) {
+      setDbg("lastErr", "cooldown");
+      return false;
+    }
+    state.lastSendAt = now;
+    if (_pendingEmojiTimer) {
+      clearInterval(_pendingEmojiTimer);
+      _pendingEmojiTimer = 0;
+    }
+    if (_pendingClickTimer) {
+      clearTimeout(_pendingClickTimer);
+      _pendingClickTimer = 0;
+    }
+    var btn = findPanelButton();
+    var item = findEmoticonItem(hash);
+    if (!item && btn && !panelOpen())
+      btn.click();
+    else if (item)
+      activateEmoticonTab(item);
+    var tries = 0;
+    _pendingEmojiTimer = setInterval(function() {
+      tries++;
+      var found = findEmoticonItem(hash);
+      if (found) {
+        clearInterval(_pendingEmojiTimer);
+        _pendingEmojiTimer = 0;
+        activateEmoticonTab(found);
+        _pendingClickTimer = setTimeout(function() {
+          _pendingClickTimer = 0;
+          var ready = findEmoticonItem(hash);
+          if (ready) {
+            ready.click();
+            setDbg("lastErr", "");
+            setDbg("lastSend", "emoji:" + hash);
+          } else {
+            setDbg("lastErr", "special_emoji_not_found");
+          }
+        }, 60);
+        return;
+      }
+      if (!panelOpen() && btn && tries < 3)
+        btn.click();
+      if (tries >= 10) {
+        clearInterval(_pendingEmojiTimer);
+        _pendingEmojiTimer = 0;
+        setDbg("lastErr", "special_emoji_not_found");
+      }
+    }, 150);
+    return true;
   }
 
   // src/sender/input-sender.js
@@ -987,6 +1000,9 @@
   var _resetBtn;
   var _resetArmed = false;
   var _resetTimer = 0;
+  var _entryMode = "";
+  var _entryColor = "";
+  var _lastThemeKey = "";
   var GEAR_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>';
   function initControlPanel(plusBtn) {
     _plusBtn2 = plusBtn;
@@ -994,30 +1010,48 @@
     createPanel();
     ensureControlPanel();
   }
+  function getThemeKey() {
+    var docEl = document.documentElement;
+    return (docEl.getAttribute("lab-style") || "") + "|" + (docEl.getAttribute("data-theme") || "") + "|" + docEl.className + "|" + (document.body ? document.body.className : "");
+  }
   function ensureControlPanel() {
     if (!_entry || !_panel)
       return;
     if (document.fullscreenElement) {
-      closePanel();
-      _entry.style.display = "none";
+      if (_entryMode !== "hidden") {
+        closePanel();
+        _entry.style.display = "none";
+        _entryMode = "hidden";
+      }
       return;
     }
     var host = findEntryHost();
+    var themeKey = getThemeKey();
     if (host) {
       if (_entry.parentNode !== host.el) {
         closePanel();
         host.el.insertBefore(_entry, host.el.firstChild);
       }
-      if (host.mode === "input-row")
-        setEntryInInputRowStyle();
-      else
-        setEntryInBarStyle();
+      if (_entryMode !== host.mode) {
+        if (host.mode === "input-row")
+          setEntryInInputRowStyle();
+        else
+          setEntryInBarStyle();
+        _entryMode = host.mode;
+        _lastThemeKey = themeKey;
+      } else if (themeKey !== _lastThemeKey) {
+        _lastThemeKey = themeKey;
+        syncEntryColor();
+      }
     } else {
       if (_entry.parentNode !== root()) {
         closePanel();
         root().appendChild(_entry);
       }
-      setEntryFallbackStyle();
+      if (_entryMode !== "fallback") {
+        setEntryFallbackStyle();
+        _entryMode = "fallback";
+      }
     }
     if (_panelOpen) {
       var r = root();
@@ -1084,7 +1118,17 @@
     return getComputedStyle(document.body).color;
   }
   function entryBaseStyle() {
-    return "box-sizing:border-box;background:transparent;border:0;padding:0;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;opacity:1;color:" + findEntryColor() + ";";
+    _entryColor = findEntryColor();
+    return "box-sizing:border-box;background:transparent;border:0;padding:0;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;opacity:1;color:" + _entryColor + ";";
+  }
+  function syncEntryColor() {
+    if (!_entry)
+      return;
+    var color = findEntryColor();
+    if (color && color !== _entryColor) {
+      _entryColor = color;
+      _entry.style.color = color;
+    }
   }
   function setEntryInBarStyle() {
     _entry.style.cssText = "margin:0 6px;width:24px;height:24px;" + entryBaseStyle();
@@ -1174,6 +1218,8 @@
   function openPanel() {
     if (!_entry || !_entry.isConnected)
       return;
+    if (_entryMode === "bar" || _entryMode === "input-row")
+      syncEntryColor();
     var r = root();
     if (_panel.parentNode !== r)
       r.appendChild(_panel);
@@ -1290,10 +1336,16 @@
     initDebugPanel();
     ensureSafeContainer();
     initControlPanel(plusBtn);
-    setupButtonEvents().injectSender(sendDanmaku);
+    setupButtonEvents(sendDanmaku);
     refreshAvailableEmojis();
     var dmContainerCache = null;
     var containerRect = null, containerRectTime = 0;
+    var lastContainerLookupTime = 0;
+    function invalidateContainerRect() {
+      containerRect = null;
+    }
+    window.addEventListener("resize", invalidateContainerRect, { passive: true });
+    window.addEventListener("scroll", invalidateContainerRect, { capture: true, passive: true });
     document.addEventListener("mousemove", function(e) {
       state.mouse.x = e.clientX;
       state.mouse.y = e.clientY;
@@ -1302,11 +1354,29 @@
         scheduleFrame();
         return;
       }
-      if (!dmContainerCache)
-        return;
-      if (!containerRect || e.timeStamp - containerRectTime > 250) {
+      var now = performance.now();
+      if (!dmContainerCache || !isElementAlive(dmContainerCache)) {
+        dmContainerCache = null;
+        containerRect = null;
+        if (now - lastContainerLookupTime > 500) {
+          lastContainerLookupTime = now;
+          var found = findDmContainer();
+          if (found) {
+            dmContainerCache = found;
+            state.noPlayerCount = 0;
+            stopContainerWaiter();
+            scheduleFrame();
+          } else {
+            startContainerWaiter();
+            return;
+          }
+        } else {
+          return;
+        }
+      }
+      if (!containerRect || now - containerRectTime > 250) {
         containerRect = dmContainerCache.getBoundingClientRect();
-        containerRectTime = e.timeStamp;
+        containerRectTime = now;
       }
       if (pointInRect(e.clientX, e.clientY, containerRect, UI.HIT_PADDING_PX)) {
         scheduleFrame();
@@ -1323,9 +1393,9 @@
       setDbg("fullscreen", !!document.fullscreenElement);
       scheduleFrame();
     });
-    var lastTickTime = 0;
     var frameCount = 0;
     var containerWaitTimer = 0;
+    var containerWaitIntervalMs = 0;
     var mouseDirty = false;
     var lastObserverContainer = null;
     function scheduleFrame() {
@@ -1334,57 +1404,49 @@
       state.rafScheduled = true;
       requestAnimationFrame(tick);
     }
+    function stopContainerWaiter() {
+      if (containerWaitTimer) {
+        clearInterval(containerWaitTimer);
+        containerWaitTimer = 0;
+        containerWaitIntervalMs = 0;
+      }
+    }
     function startContainerWaiter() {
-      if (containerWaitTimer)
+      var intervalMs = state.noPlayerCount >= TIMING.NO_PLAYER_THRESHOLD ? TIMING.LOW_FREQ_POLL_MS : TIMING.DM_WAIT_POLL_MS;
+      if (containerWaitTimer && containerWaitIntervalMs === intervalMs)
         return;
+      stopContainerWaiter();
+      containerWaitIntervalMs = intervalMs;
       containerWaitTimer = setInterval(function() {
-        if (state.noPlayerCount > TIMING.NO_PLAYER_THRESHOLD) {
-          clearInterval(containerWaitTimer);
-          containerWaitTimer = 0;
+        if (document.hidden)
           return;
-        }
         var container2 = findDmContainer();
         if (container2) {
           dmContainerCache = container2;
           containerRect = null;
-          scanAndCache(container2);
-          clearInterval(containerWaitTimer);
-          containerWaitTimer = 0;
+          state.noPlayerCount = 0;
+          stopContainerWaiter();
           scheduleFrame();
+          return;
         }
-      }, TIMING.DM_WAIT_POLL_MS);
+        state.noPlayerCount++;
+        if (state.noPlayerCount >= TIMING.NO_PLAYER_THRESHOLD && containerWaitIntervalMs !== TIMING.LOW_FREQ_POLL_MS) {
+          startContainerWaiter();
+        }
+      }, intervalMs);
     }
     function resolvePayload(el) {
-      var cached = getCachedParsed(el);
-      var parsed = cached && el.textContent === cached._raw ? cached : getDmText(el);
-      if (cached)
-        cached._raw = el.textContent;
-      if (!cached || cached.text !== parsed.text || cached.type !== parsed.type) {
-        cacheParsed(el, parsed);
-        cached = parsed;
-      }
+      var parsed = getDmText(el);
       if (parsed.type === "emoji-special" && parsed.hash && !isSpecialEmojiAvailable(parsed.hash)) {
         return { type: "unknown", text: "" };
       }
-      return cached;
+      return parsed;
     }
     function handleNoHit() {
-      if (!state.currentHit)
-        return;
-      if (state.leaveTimer)
-        return;
-      state.leaveTimer = setTimeout(function() {
-        state.leaveTimer = 0;
-        hideBtn();
-        clearCurrentHit();
-        setDbg("hitSource", "");
-        setDbg("hitSelector", "");
-        setDbg("hitRect", "");
-      }, TIMING.LEAVE_DELAY_MS);
+      scheduleLeave(hideBtn);
     }
     function tick() {
       state.rafScheduled = false;
-      lastTickTime = performance.now();
       var dmContainer = dmContainerCache && isElementAlive(dmContainerCache) ? dmContainerCache : findDmContainer();
       if (CONFIG.debug)
         setDbg("mouse", state.mouse.x + "," + state.mouse.y);
@@ -1394,14 +1456,13 @@
       if (!dmContainer) {
         state.noPlayerCount++;
         startContainerWaiter();
-        if (state.noPlayerCount > TIMING.NO_PLAYER_THRESHOLD) {
-          setTimeout(function() {
-            scheduleFrame();
-          }, TIMING.LOW_FREQ_POLL_MS);
-          return;
-        }
+        if (CONFIG.debug)
+          setDbg("dmCount", 0);
       } else {
         state.noPlayerCount = 0;
+        stopContainerWaiter();
+        if (CONFIG.debug)
+          setDbg("dmCount", countDanmuNodes(dmContainer));
       }
       mountOverlay();
       ensureSafeContainer();
@@ -1426,10 +1487,7 @@
         if (!hit) {
           handleNoHit();
         } else {
-          if (state.leaveTimer) {
-            clearTimeout(state.leaveTimer);
-            state.leaveTimer = 0;
-          }
+          cancelLeaveTimer();
           var payload = resolvePayload(hit.el);
           if (!payload.text) {
             handleNoHit();
@@ -1468,33 +1526,17 @@
     setDbg("cooldownMs", CONFIG.cooldownMs);
     setDbg("enableSendCooldown", CONFIG.enableSendCooldown);
     renderDebug();
-    setInterval(ensureControlPanel, 2e3);
+    setInterval(function() {
+      if (!document.hidden)
+        ensureControlPanel();
+    }, 2e3);
     var container = findDmContainer();
     dmContainerCache = container;
-    if (container)
-      scanAndCache(container);
-    else {
+    if (!container) {
       containerRect = null;
       setDbg("dmCount", 0);
+      startContainerWaiter();
     }
-    startContainerWaiter();
-    setInterval(function() {
-      if (state.noPlayerCount > TIMING.NO_PLAYER_THRESHOLD)
-        return;
-      var scope = findDmContainer();
-      var cacheChanged = scope !== dmContainerCache;
-      if (scope)
-        scanAndCache(scope, { invalidate: true });
-      else {
-        containerRect = null;
-        setDbg("dmCount", 0);
-      }
-      if (cacheChanged) {
-        containerRect = null;
-        scheduleFrame();
-      }
-      dmContainerCache = scope;
-    }, TIMING.DM_SCAN_POLL_MS);
     scheduleFrame();
     console.log("[DM+1] " + (true ? "v0.0.8" : "dev") + " loaded");
   })();

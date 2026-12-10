@@ -11,52 +11,56 @@ Tampermonkey 油猴脚本。在 B站直播间悬停弹幕时显示 `+1` 按钮�
 ```
 src/
   core/
-    observer.js       # MutationObserver：监听弹幕注入/移除，解析缓存，冻结节点救援
-    danmu-cache.js    # WeakMap 缓存弹幕解析结果，避免重复 parse
-    hit-test.js       # 鼠标命中检测（elementsFromPoint + rect fallback）
-    danmu-parser.js   # 弹幕内容提取（文字/表情IMG/span.emoji）
-    freeze.js         # 弹幕冻结/解冻 + ghost 清理生命周期
+    observer.js       # MutationObserver：O(1) 冻结节点救援与弹幕遍历/计数工具
+    hit-test.js       # 鼠标命中检测（currentHit 短路 + safeContainer + Y 轨道预筛 laneScan）
+    danmu-parser.js   # 弹幕内容按需提取（文字/表情IMG/span.emoji/特殊表情）
+    emoji.js          # 表情 hash 提取、可用性接口拉取（含 /blanc/{roomId}）与权限校验
+    freeze.js         # 弹幕冻结/解冻、leaveTimer 生命周期与 ghost 清理
     env-detector.js   # 环境检测：全屏scope、活动页外壳（isActivityShell）
   ui/
     button.js         # +1 按钮 UI：创建、定位、显示/隐藏、事件绑定
     control-panel.js  # 页内设置面板：控制栏齿轮入口 + 浮层（冷却/透明度/调试/重置）
-    debug-panel.js    # 固定定位调试面板，全屏时迁移到 fullscreenElement
+    debug-panel.js    # 固定定位调试面板，微任务合并渲染，全屏时迁移到 fullscreenElement
     safe-container.js # 冻结弹幕安全容器 + rescue
   sender/
-    input-sender.js   # 发送：优先全屏输入框、查找发送按钮（多策略/宽松匹配）、冷却管理
+    cooldown.js       # 全局发送冷却校验（canSend）
+    input-sender.js   # 文本/普通表情发送：优先全屏输入框、查找发送按钮、派发输入与发送
+    special-emoji-sender.js # 特殊大图表情发送：打开表情面板、切换分页、防重入点击
   config.js           # 常量（TIMING/UI/DM_SELECTORS）+ 持久化（GM_getValue→localStorage）
   emoji-map.js        # 表情 resource_id → name 映射（由 bilibili-emoji/bilibili-emoji.csv 生成）
   state.js            # 全局状态：{currentHit,frozenRect,lastSendAt,...}
   utils.js            # 工具：root(),isElementAlive(),clamp(),pointInRect(),firstMatch()
-  index.js            # 入口：组装模块、主循环（按需启停）
+  index.js            # 入口：组装模块、按需主循环与懒解析调度
 build.js              # esbuild 打包：注入==UserScript==头（含@match blanc*），输出IIFE格式
 bili-danmu-plus1.user.js              # 构建产物
 ```
 
 ### 模块依赖原则
 
-- `observer.js` 依赖 `danmu-cache.js`（缓存），不再依赖 `hit-test.js`
-- `hit-test.js` 为纯命中检测，缓存逻辑已移出
-- `button.js` 为纯按钮 UI，freeze/ghost 生命周期已移入 `freeze.js`
-- `index.js` 直接依赖 `danmu-cache.js` 和 `freeze.js`，不通过 button/hit-test 间接获取
+- `observer.js` 只依赖 `env-detector.js` / `safe-container.js` / `debug-panel.js`，不再做新增节点预解析
+- `hit-test.js` 为纯命中检测（优先检测 `currentHit` 与 `safeContainer`，再按行内 `--top`/`--translateY` 预筛轨道后测 `getBoundingClientRect`）
+- `freeze.js` 统一管理弹幕冻结/解冻、ghost 清理与 `leaveTimer`（`scheduleLeave` / `cancelLeaveTimer`）
+- `core/emoji.js` 专注表情 hash 与权限可用性；`sender/cooldown.js` 专注冷却；`sender/special-emoji-sender.js` 与 `sender/input-sender.js` 并列
+- `button.js` 专注按钮 UI 与交互，直接通过 `setupButtonEvents(sendDanmaku)` 注入发送函数
 - `control-panel.js` 接受 `plusBtn` DOM 元素作为参数，负责控制栏入口重挂载与设置浮层
 
-## 弹幕命中与缓存策略
+## 弹幕命中与懒解析策略
 
 B站弹幕DOM特征：
-- 容器：`.danmaku-item-container`（会被B站不断销毁重建）
-- 弹幕节点：`div.bili-danmaku-x-dm[role="comment"]`
-- 动画：CSS 自定义属性驱动（`--translateX`、`--duration`、`--top`），容器层 `pointer-events:none`
-- 节点扁平结构：文本直接在 div 内，无 data-* 属性，状态全编码在 CSS 自定义属性中
+- 容器：`.danmaku-item-container`（`overflow: hidden; contain: paint`）
+- 父层 `.web-player-danmaku` 显式设置了 `pointer-events: none`，且 `.bili-danmaku-x-dm` 未覆写 `pointer-events`，导致 `elementsFromPoint` 对正常弹幕无法命中
+- 弹幕节点：`div.bili-danmaku-x-dm[role="comment"]`，可见态带 `.bili-danmaku-x-show`（禁用态带 `.bili-danmaku-x-disable`）
+- 动画与纵向定位：滚动类（`roll` / `reverse` / `bidirection-reverse`）通过 `--top` + `--translateX` + `--duration` 驱动；居中类（`.bili-danmaku-x-center`）通过 `top: 0; transform: translate(-50%, var(--translateY, 0))` 定位
 
 当前实现：
-1. `mousemove` 设置 `mouseDirty` 标记 + 唤醒主循环
-2. `tick()` 内仅在 `mouseDirty=true` 时执行 `hitTest(elementsFromPoint)`，完成后置 false
-3. MutationObserver 用于新增节点解析缓存与冻结节点救援
-4. 300ms 扫描兜底补缓存 + 缓存失效检测（textContent 比对，仅重解析变更节点）
-5. 命中后 freeze，按钮跟随鼠标 X（clamp 到弹幕矩形内）
-6. 鼠标静止且无命中时循环停止，等待下次 mousemove 唤醒
-7. 活动页外壳（`isActivityShell()`）跳过初始化，iframe（`/blanc/*`）内正常初始化
+1. `mousemove` 设置 `mouseDirty` 标记 + 唤醒主循环（支持 `resize` / `scroll` 被动失效容器矩形缓存）
+2. `tick()` 内仅在 `mouseDirty=true` 时执行 `hitTest`，完成后置 false
+3. `hitTest` 按优先级短路：当前命中节点 `currentHit` → 安全容器 `safeContainer` 救援节点 → `.danmaku-item-container` 内 `laneScan`（先过滤可见类，再读行内 `--top` / `--translateY` 做 Y 轨道零重排预筛，最后才对候选节点调 `getBoundingClientRect()`）
+4. 命中时才通过 `getDmText(el)` 按需懒解析，无需后台 300ms 扫描或预解析缓存
+5. `MutationObserver` 仅在变化回调中 O(1) 检查当前冻结的 `state.currentHit.el` 是否脱离 DOM，及时移入安全容器救援
+6. 命中后 freeze，按钮跟随鼠标 X（clamp 到弹幕矩形内）
+7. 鼠标静止且无命中时循环停止，等待下次 mousemove 唤醒
+8. 活动页外壳（`isActivityShell()`）跳过初始化，iframe（`/blanc/*`）内正常初始化
 
 ## 关键技术细节
 
@@ -137,14 +141,12 @@ B站弹幕DOM特征：
 ```
 mousemove -> mouseDirty=true + scheduleFrame()
   -> tick()
-    -> mouseDirty? hitTest(elementsFromPoint)
-      -> resolveDanmuNode
-      -> resolvePayload (WeakMap cache, or parse on demand)
+    -> mouseDirty? hitTest (currentHit -> safeContainer -> laneScan)
+      -> resolvePayload (hover 按需 getDmText)
       -> freeze + showBtn
 
 MutationObserver
-  -> addedNodes -> parse + cache
-  -> removedNodes + frozen? -> rescue (移入安全容器)
+  -> 仅检查当前冻结的 state.currentHit.el 是否已脱离 DOM -> rescue (移入安全容器)
 ```
 
 ### 主循环启停策略
@@ -182,26 +184,20 @@ MutationObserver
 - 选择器优先级链维护在 `config.js`
 - 支持通过调试面板实时查看命中选择器和节点结构
 
-### 缓存失效策略
-
-- MO 新增节点时解析并缓存（`cacheParsed` 同时存储 `_raw: el.textContent`）
-- 命中时做轻量校验：若 `el.textContent === cached._raw` 直接返回缓存；不一致才重新解析比对
-- 300ms 扫描遍历全部节点：未缓存则解析；已缓存但 `textContent !== cached._raw` 则重解析并更新（`_raw` 始终保持同步）
-
 ## 命中检测模块（core/hit-test.js）
 
 职责边界：
 
 - 负责”从鼠标坐标找到弹幕节点”的逻辑
 - 只返回命中结果，不直接操作 UI/发送逻辑
-- 弹幕内容缓存由 `observer.js` 预解析并写入 WeakMap，命中时做一致性校验
+- 弹幕内容改为 hover 命中时按需解析，不再维护全局或 WeakMap 预解析缓存
 
 核心流程：
 
-1. `elementsFromPoint(x, y)` 获取层级栈
-2. 从栈内向上找最近的弹幕节点（`DM_NODE_SELECTOR`）
-3. 若未命中，执行 `fallbackScan` 遍历当前容器内弹幕（容器缺失则直接返回）
-4. 命中后返回 `{ el, rect, source }`
+1. 快速路径：若当前有活跃命中 `state.currentHit.el`，优先检测其矩形（`source: 'currentHit'`）
+2. 救援层：遍历 `_safeContainer.children`（`source: 'safeContainer'`）
+3. 容器边界短路：校验鼠标是否在 `.danmaku-item-container` 矩形内
+4. 轨道预筛 `laneScan`（`source: 'laneScan'`）：跳过未带 `.bili-danmaku-x-show` 或带 `.bili-danmaku-x-disable` 的不可见节点，读取行内 `--top`（滚动类）或 `--translateY`（`.bili-danmaku-x-center`）做纵向带过滤（旋转容器或非 px 值安全回退），仅对可能相交的节点调用 `getBoundingClientRect()`
 
 容器范围职责：
 
@@ -227,20 +223,20 @@ MutationObserver
 - `fullscreen`: boolean，全屏状态
 
 命中链路字段：
-- `hitSource`: string，`elementsFromPoint` 或 `fallbackScan`
+- `hitSource`: string，`currentHit`、`safeContainer` 或 `laneScan`
 - `hitSelector`: string，命中节点的简短选择器路径
 - `hitRect`: string，`left,top,width,height`（冻结时快照）
 
 ## 性能策略
 
 - **主循环按需启停**：鼠标静止且无命中时 rAF 循环完全停止，等待 mousemove 唤醒
-- **`mouseDirty` 标记**：mousemove 置 true，tick 内 hitTest 后置 false，避免鼠标静止时重复执行 `elementsFromPoint`
+- **`mouseDirty` 标记**：mousemove 置 true，tick 内 hitTest 后置 false，避免鼠标静止时重复命中计算
 - **`dmContainerCache` 守卫**：mousemove 仅在容器存在或活跃命中时唤醒循环，页面空白区域移动鼠标零开销
-- `mousemove` 使用 rAF 合并，1 帧仅处理最后一次坐标
-- 弹幕解析结果只存 WeakMap，不做全局数组缓存
-- `setDbg` 调用仅在 `CONFIG.debug` 为 true 时执行，非 debug 模式零开销
-- 未开播降频：`noPlayerCount > 30` 后切换为 2s 低频轮询
-- 300ms 定时扫描仅补"未缓存"节点，不做全量解析
+- **`hitTest` 零重排轨道预筛**：跳过 `elementsFromPoint`，先短路当前命中与救援层，再按行内 `--top` / `--translateY` 过滤轨道后才调用 `getBoundingClientRect()`
+- **hover 懒解析 & O(1) MO**：不在 `MutationObserver` 中遍历新增弹幕，也不做 300ms 轮询扫描
+- **`setDbg` 节流与合并**：非 debug 模式直接跳过；debug 模式下通过微任务合并同帧多次更新
+- **页面可见性守卫**：`document.hidden` 时跳过后台定时检查，未开播达到阈值后切换为 2s 低频等待
+- **控制栏主题防抖**：`ensureControlPanel` 仅在挂载模式或主题标记变化时更新颜色，避免 2s 周期重排
 
 ## 测试与验证清单
 

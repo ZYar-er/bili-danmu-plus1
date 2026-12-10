@@ -1,5 +1,5 @@
 import { EMOJI_ID_TO_NAME } from '../emoji-map.js';
-import { specialEmojiFromImg } from '../special-emoji.js';
+import { emojiHashFromSrc, specialEmojiFromImg } from './emoji.js';
 
 function resolveEmojiNameFromImg(img) {
   var name = img.dataset.name || img.getAttribute('alt') || '';
@@ -14,11 +14,13 @@ function resolveEmojiNameFromImg(img) {
 
   if (!rid) {
     var src = img.getAttribute('src') || img.src || '';
-    var match = src.match(/bfs\/live\/([0-9a-f]+)/i);
-    if (match) rid = match[1];
+    rid = emojiHashFromSrc(src);
   }
 
-  if (rid && EMOJI_ID_TO_NAME[rid]) return EMOJI_ID_TO_NAME[rid];
+  if (rid) {
+    var mapped = EMOJI_ID_TO_NAME[rid] || EMOJI_ID_TO_NAME[String(rid).toLowerCase()];
+    if (mapped) return mapped;
+  }
   return '';
 }
 

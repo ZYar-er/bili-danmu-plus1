@@ -2,17 +2,16 @@ import { TIMING, CONFIG, DM_NODE_SELECTOR, DM_CONTAINER_SELECTORS, UI } from './
 import { state } from './state.js';
 import { isElementAlive, pointInRect } from './utils.js';
 import { getScope, isActivityShell } from './core/env-detector.js';
-import { scanAndCache, findDmContainer, bindObserverTarget } from './core/observer.js';
+import { countDanmuNodes, findDmContainer, bindObserverTarget } from './core/observer.js';
 import { hitTest } from './core/hit-test.js';
-import { cacheParsed, getCachedParsed } from './core/danmu-cache.js';
 import { getDmText } from './core/danmu-parser.js';
 import { createPlusBtn, showBtn, hideBtn, mountOverlay, setupButtonEvents } from './ui/button.js';
-import { freeze, clearCurrentHit } from './core/freeze.js';
+import { freeze, clearCurrentHit, cancelLeaveTimer, scheduleLeave } from './core/freeze.js';
 import { initDebugPanel, ensureDebugPanelParent, setDbg, renderDebug } from './ui/debug-panel.js';
 import { ensureSafeContainer } from './ui/safe-container.js';
 import { sendDanmaku } from './sender/input-sender.js';
 import { initControlPanel, ensureControlPanel } from './ui/control-panel.js';
-import { isSpecialEmojiAvailable, refreshAvailableEmojis } from './special-emoji.js';
+import { isSpecialEmojiAvailable, refreshAvailableEmojis } from './core/emoji.js';
 
 (function init() {
   if (isActivityShell()) {
@@ -52,13 +51,21 @@ import { isSpecialEmojiAvailable, refreshAvailableEmojis } from './special-emoji
   initControlPanel(plusBtn);
 
   // 注入 sendDanmaku 到按钮 click 事件
-  setupButtonEvents().injectSender(sendDanmaku);
+  setupButtonEvents(sendDanmaku);
 
   refreshAvailableEmojis();
 
   // ========= mousemove =========
   var dmContainerCache = null;
   var containerRect = null, containerRectTime = 0;
+  var lastContainerLookupTime = 0;
+
+  function invalidateContainerRect() {
+    containerRect = null;
+  }
+  window.addEventListener('resize', invalidateContainerRect, { passive: true });
+  window.addEventListener('scroll', invalidateContainerRect, { capture: true, passive: true });
+
   document.addEventListener('mousemove', function (e) {
     state.mouse.x = e.clientX;
     state.mouse.y = e.clientY;
@@ -69,12 +76,32 @@ import { isSpecialEmojiAvailable, refreshAvailableEmojis } from './special-emoji
       scheduleFrame();
       return;
     }
-    // 没有容器时不做任何调度（页面未加载或非直播页）
-    if (!dmContainerCache) return;
+
+    var now = performance.now();
+    if (!dmContainerCache || !isElementAlive(dmContainerCache)) {
+      dmContainerCache = null;
+      containerRect = null;
+      if (now - lastContainerLookupTime > 500) {
+        lastContainerLookupTime = now;
+        var found = findDmContainer();
+        if (found) {
+          dmContainerCache = found;
+          state.noPlayerCount = 0;
+          stopContainerWaiter();
+          scheduleFrame();
+        } else {
+          startContainerWaiter();
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+
     // 缓存容器 rect，短 TTL 避免每帧强制重排，同时降低容器位移后的误判窗口
-    if (!containerRect || e.timeStamp - containerRectTime > 250) {
+    if (!containerRect || now - containerRectTime > 250) {
       containerRect = dmContainerCache.getBoundingClientRect();
-      containerRectTime = e.timeStamp;
+      containerRectTime = now;
     }
     if (pointInRect(e.clientX, e.clientY, containerRect, UI.HIT_PADDING_PX)) {
       scheduleFrame();
@@ -95,9 +122,9 @@ import { isSpecialEmojiAvailable, refreshAvailableEmojis } from './special-emoji
   });
 
   // ========= 主循环 =========
-  var lastTickTime = 0;
   var frameCount = 0;
   var containerWaitTimer = 0;
+  var containerWaitIntervalMs = 0;
   var mouseDirty = false;
   var lastObserverContainer = null;
 
@@ -107,56 +134,53 @@ import { isSpecialEmojiAvailable, refreshAvailableEmojis } from './special-emoji
     requestAnimationFrame(tick);
   }
 
+  function stopContainerWaiter() {
+    if (containerWaitTimer) {
+      clearInterval(containerWaitTimer);
+      containerWaitTimer = 0;
+      containerWaitIntervalMs = 0;
+    }
+  }
+
   function startContainerWaiter() {
-    if (containerWaitTimer) return;
+    var intervalMs = state.noPlayerCount >= TIMING.NO_PLAYER_THRESHOLD
+      ? TIMING.LOW_FREQ_POLL_MS
+      : TIMING.DM_WAIT_POLL_MS;
+    if (containerWaitTimer && containerWaitIntervalMs === intervalMs) return;
+    stopContainerWaiter();
+    containerWaitIntervalMs = intervalMs;
     containerWaitTimer = setInterval(function () {
-      if (state.noPlayerCount > TIMING.NO_PLAYER_THRESHOLD) {
-        clearInterval(containerWaitTimer);
-        containerWaitTimer = 0;
-        return;
-      }
+      if (document.hidden) return;
       var container = findDmContainer();
       if (container) {
         dmContainerCache = container;
         containerRect = null;
-        scanAndCache(container);
-        clearInterval(containerWaitTimer);
-        containerWaitTimer = 0;
+        state.noPlayerCount = 0;
+        stopContainerWaiter();
         scheduleFrame();
+        return;
       }
-    }, TIMING.DM_WAIT_POLL_MS);
+      state.noPlayerCount++;
+      if (state.noPlayerCount >= TIMING.NO_PLAYER_THRESHOLD && containerWaitIntervalMs !== TIMING.LOW_FREQ_POLL_MS) {
+        startContainerWaiter();
+      }
+    }, intervalMs);
   }
 
   function resolvePayload(el) {
-    var cached = getCachedParsed(el);
-    var parsed = (cached && el.textContent === cached._raw) ? cached : getDmText(el);
-    if (cached) cached._raw = el.textContent;
-    if (!cached || cached.text !== parsed.text || cached.type !== parsed.type) {
-      cacheParsed(el, parsed);
-      cached = parsed;
-    }
+    var parsed = getDmText(el);
     if (parsed.type === 'emoji-special' && parsed.hash && !isSpecialEmojiAvailable(parsed.hash)) {
       return { type: 'unknown', text: '' };
     }
-    return cached;
+    return parsed;
   }
 
   function handleNoHit() {
-    if (!state.currentHit) return;
-    if (state.leaveTimer) return;
-    state.leaveTimer = setTimeout(function () {
-      state.leaveTimer = 0;
-      hideBtn();
-      clearCurrentHit();
-      setDbg('hitSource', '');
-      setDbg('hitSelector', '');
-      setDbg('hitRect', '');
-    }, TIMING.LEAVE_DELAY_MS);
+    scheduleLeave(hideBtn);
   }
 
   function tick() {
     state.rafScheduled = false;
-    lastTickTime = performance.now();
     var dmContainer = dmContainerCache && isElementAlive(dmContainerCache)
       ? dmContainerCache
       : findDmContainer();
@@ -168,12 +192,11 @@ import { isSpecialEmojiAvailable, refreshAvailableEmojis } from './special-emoji
     if (!dmContainer) {
       state.noPlayerCount++;
       startContainerWaiter();
-      if (state.noPlayerCount > TIMING.NO_PLAYER_THRESHOLD) {
-        setTimeout(function () { scheduleFrame(); }, TIMING.LOW_FREQ_POLL_MS);
-        return;
-      }
+      if (CONFIG.debug) setDbg('dmCount', 0);
     } else {
       state.noPlayerCount = 0;
+      stopContainerWaiter();
+      if (CONFIG.debug) setDbg('dmCount', countDanmuNodes(dmContainer));
     }
 
     mountOverlay();
@@ -201,7 +224,7 @@ import { isSpecialEmojiAvailable, refreshAvailableEmojis } from './special-emoji
       if (!hit) {
         handleNoHit();
       } else {
-        if (state.leaveTimer) { clearTimeout(state.leaveTimer); state.leaveTimer = 0; }
+        cancelLeaveTimer();
         var payload = resolvePayload(hit.el);
         if (!payload.text) {
           handleNoHit();
@@ -242,34 +265,18 @@ import { isSpecialEmojiAvailable, refreshAvailableEmojis } from './special-emoji
   setDbg('cooldownMs', CONFIG.cooldownMs);
   setDbg('enableSendCooldown', CONFIG.enableSendCooldown);
   renderDebug();
-  setInterval(ensureControlPanel, 2000);
+  setInterval(function () {
+    if (!document.hidden) ensureControlPanel();
+  }, 2000);
 
-  // 初始扫描
+  // 初始容器检查
   var container = findDmContainer();
   dmContainerCache = container;
-  if (container) scanAndCache(container);
-  else {
+  if (!container) {
     containerRect = null;
     setDbg('dmCount', 0);
+    startContainerWaiter();
   }
-  startContainerWaiter();
-
-  // 定期兜底扫描（高频，减少漏绑）
-  setInterval(function () {
-    if (state.noPlayerCount > TIMING.NO_PLAYER_THRESHOLD) return;
-    var scope = findDmContainer();
-    var cacheChanged = scope !== dmContainerCache;
-    if (scope) scanAndCache(scope, { invalidate: true });
-    else {
-      containerRect = null;
-      setDbg('dmCount', 0);
-    }
-    if (cacheChanged) {
-      containerRect = null;
-      scheduleFrame();
-    }
-    dmContainerCache = scope;
-  }, TIMING.DM_SCAN_POLL_MS);
 
   scheduleFrame();
   console.log('[DM+1] ' + (typeof __VERSION__ !== 'undefined' ? __VERSION__ : 'dev') + ' loaded');

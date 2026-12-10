@@ -45,8 +45,13 @@ export function unfreeze(el) {
       if (el.parentNode) el.remove();
     } else if (el.dataset.dm1RescueCleaned !== '1') {
       el.dataset.dm1RescueCleaned = '1';
-      el.addEventListener('animationend', function () { if (el.parentNode) el.remove(); });
-      setTimeout(function () { if (el.parentNode) el.remove(); }, TIMING.GHOST_CLEANUP_MS);
+      var cleanupTimer = setTimeout(function () {
+        if (el.parentNode) el.remove();
+      }, TIMING.GHOST_CLEANUP_MS);
+      el.addEventListener('animationend', function () {
+        clearTimeout(cleanupTimer);
+        if (el.parentNode) el.remove();
+      }, { once: true });
     }
   }
   setDbg('frozen', false);
@@ -61,5 +66,26 @@ export function clearCurrentHit() {
   state.frozenRect = null;
   setDbg('hitText', '');
   setDbg('hitType', '');
+  setDbg('hitSource', '');
+  setDbg('hitSelector', '');
+  setDbg('hitRect', '');
   setDbg('currentConnected', false);
+}
+
+export function cancelLeaveTimer() {
+  if (state.leaveTimer) {
+    clearTimeout(state.leaveTimer);
+    state.leaveTimer = 0;
+  }
+}
+
+export function scheduleLeave(onLeave, reset) {
+  if (!state.currentHit) return;
+  if (reset) cancelLeaveTimer();
+  else if (state.leaveTimer) return;
+  state.leaveTimer = setTimeout(function () {
+    state.leaveTimer = 0;
+    if (onLeave) onLeave();
+    clearCurrentHit();
+  }, TIMING.LEAVE_DELAY_MS);
 }

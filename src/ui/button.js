@@ -2,7 +2,7 @@ import { UI, CONFIG, TIMING } from '../config.js';
 import { state } from '../state.js';
 import { root, isElementAlive, clamp } from '../utils.js';
 import { setDbg } from './debug-panel.js';
-import { clearCurrentHit } from '../core/freeze.js';
+import { clearCurrentHit, cancelLeaveTimer, scheduleLeave } from '../core/freeze.js';
 
 var _plusBtn;
 
@@ -10,7 +10,7 @@ export function createPlusBtn() {
   _plusBtn = document.createElement('button');
   _plusBtn.textContent = '+1';
   _plusBtn.style.cssText = 'position:fixed;display:none;z-index:' + UI.Z_INDEX
-    + ';padding:4px 10px;border:1px solid rgba(255,255,255,.82);border-radius:8px;background:rgba(0,0,0,.86);color:#fff;font-size:12px;line-height:1;cursor:pointer;user-select:none;pointer-events:auto;box-shadow:0 2px 10px rgba(0,0,0,.4);transform:translate(-50%,-50%);will-change:left,top;opacity:' + CONFIG.btnOpacity;
+    + ';padding:4px 10px;border:1px solid rgba(255,255,255,.82);border-radius:8px;background:rgba(0,0,0,.86);color:#fff;font-size:12px;line-height:1;cursor:pointer;user-select:none;pointer-events:auto;box-shadow:0 2px 10px rgba(0,0,0,.4);transform:translate(-50%,-50%);opacity:' + CONFIG.btnOpacity;
   return _plusBtn;
 }
 
@@ -49,21 +49,16 @@ export function mountOverlay() {
   if (_plusBtn && _plusBtn.parentNode !== r) r.appendChild(_plusBtn);
 }
 
-export function setupButtonEvents() {
+export function setupButtonEvents(sendDanmaku) {
   // 按钮 hover 取消/启动 leaveTimer
   _plusBtn.addEventListener('mouseenter', function () {
-    if (state.leaveTimer) { clearTimeout(state.leaveTimer); state.leaveTimer = 0; }
+    cancelLeaveTimer();
   });
   _plusBtn.addEventListener('mouseleave', function () {
-    state.leaveTimer = setTimeout(function () {
-      state.leaveTimer = 0;
-      hideBtn();
-      clearCurrentHit();
-    }, TIMING.LEAVE_DELAY_MS);
+    scheduleLeave(hideBtn, true);
   });
 
   // 按钮点击
-  var _sendDanmaku; // 由 index 注入
   _plusBtn.addEventListener('click', function (e) {
     e.preventDefault();
     e.stopPropagation();
@@ -71,9 +66,10 @@ export function setupButtonEvents() {
     if (state.clickLocked || now - state.lastClickAt < TIMING.CLICK_DEBOUNCE_MS) return;
     state.lastClickAt = now;
     if (!state.currentHit || !state.currentHit.text) return;
+    cancelLeaveTimer();
     state.clickLocked = true;
     setBtnFeedback();
-    _sendDanmaku(state.currentHit);
+    sendDanmaku(state.currentHit);
     setTimeout(function () {
       resetBtnFeedback();
       state.clickLocked = false;
@@ -81,10 +77,6 @@ export function setupButtonEvents() {
       clearCurrentHit();
     }, TIMING.FEEDBACK_MS);
   });
-
-  return {
-    injectSender: function (sendFn) { _sendDanmaku = sendFn; }
-  };
 }
 
 function setBtnFeedback() {

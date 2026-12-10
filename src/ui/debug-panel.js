@@ -1,8 +1,6 @@
-import { UI } from '../config.js';
-import { CONFIG } from '../config.js';
-import { state } from '../state.js';
+import { UI, CONFIG } from '../config.js';
 import { root } from '../utils.js';
-import { getScope, isActivityShell } from '../core/env-detector.js';
+import { isActivityShell } from '../core/env-detector.js';
 
 var _debugPanel;
 
@@ -45,11 +43,18 @@ var DBG = {
   enableSendCooldown: CONFIG.enableSendCooldown,
 };
 
+var _renderScheduled = false;
+
 export function setDbg(k, v) {
   if (!CONFIG.debug) return;
   if (DBG[k] === v) return;
   DBG[k] = v;
-  renderDebug();
+  if (_renderScheduled) return;
+  _renderScheduled = true;
+  Promise.resolve().then(function () {
+    _renderScheduled = false;
+    renderDebug();
+  });
 }
 
 export function renderDebug() {
