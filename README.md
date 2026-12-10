@@ -8,7 +8,7 @@
 
 鼠标悬停 B站直播弹幕，一键发送同款弹幕 +1。
 
-> **v0.0.8** — 代码由 AI 辅助生成，人工审核与调优。
+> **v0.0.9** — 代码由 AI 辅助生成，人工审核与调优。
 
 ## 功能
 
@@ -58,13 +58,13 @@
 开启调试面板后，左上角会显示：
 
 ```
-[DM+1 DEBUG v0.0.8]
+[DM+1 DEBUG v0.0.9]
 frame            : 1234       # rAF 帧计数
 dmCount          : 35         # 当前页面的弹幕 DOM 数量
 mouse            : 640,480    # 鼠标坐标
 hitType          : text       # 当前命中的弹幕类型 (text/emoji/emoji-sm/mixed)
 hitText          : 233333     # 当前命中的弹幕文字
-hitSource        : elementsFromPoint  # 命中来源 (elementsFromPoint/fallbackScan)
+hitSource        : laneScan   # 命中来源 (currentHit/safeContainer/laneScan)
 hitSelector      : div.bili-danmaku-x-dm... # 命中节点路径
 hitRect          : 120,80,300,36 # 命中矩形 (left,top,width,height)
 btnVisible       : true       # +1 按钮是否可见
@@ -132,7 +132,7 @@ GitHub Actions 已配置为：
 如果你要手动发布：
 
 1. 先执行 `npm run build`
-2. 再创建并推送一个 `v0.0.8` 形式的标签
+2. 再创建并推送一个 `v0.0.9` 形式的标签
 3. GitHub Actions 会自动完成 Release 发布
 
 ## 贡献
